@@ -89,6 +89,10 @@ jobs:
         with:
           enable-cache: true
 
+      # Same step as ci.yml's `Test` job: the video-assembly tests fail under CI
+      # without `ffmpeg` and `ffprobe`, and the pytest run below includes them.
+      - run: (command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null) || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+
       - run: uv sync --all-groups
 
       # Full CI gate re-run on the tag, not just a build — a tag push must

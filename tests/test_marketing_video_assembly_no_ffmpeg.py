@@ -2,12 +2,11 @@
 exercised WITHOUT a real `ffmpeg` binary on `PATH`.
 
 `tests/test_marketing_video_assembly.py` skips its ENTIRE module when ffmpeg
-is absent (deliberately — most of it renders and inspects real mp4 output,
-which genuinely needs the binary). But that module-wide skip also hides two
-tests that do not actually need ffmpeg at all, and on a CI runner with no
-ffmpeg installed, that made both of these named failure modes completely
-unexercised — not merely skipped for a good reason, but never observed by
-anything.
+is absent outside CI (deliberately — most of it renders and inspects real mp4
+output, which genuinely needs the binary; under CI it fails instead). But that
+module-wide gate also covers two tests that do not actually need ffmpeg at
+all, so on a machine with no ffmpeg installed both of these named failure
+modes would go unexercised.
 
 Both are decoupled from ffmpeg here, so they run everywhere:
 

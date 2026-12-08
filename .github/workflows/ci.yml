@@ -73,13 +73,11 @@ jobs:
         with:
           enable-cache: true
       # video_assembly.py's determinism tests (tests/test_marketing_video_assembly.py)
-      # skip — not fail — when no `ffmpeg` binary is on PATH, so a runner
-      # image without one would make this job report green having actually
-      # run zero of them. ubuntu-latest ships ffmpeg preinstalled, so this is
-      # a no-op there; it only does real work the day RUNNER_LABEL routes this
-      # repo to a self-hosted image that doesn't (see AGENTS.md #9 — that
-      # switch happens outside this repo's control).
-      - run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      # need both `ffmpeg` and `ffprobe` and, with `CI` set, fail when either is
+      # missing from PATH. Not every runner image ships them (see AGENTS.md #9 —
+      # RUNNER_LABEL changes the image from outside this repo), so install the
+      # package, which carries both, unless both are already there.
+      - run: (command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null) || (sudo apt-get update && sudo apt-get install -y ffmpeg)
       - run: uv sync --all-groups
       # `--cov-report=json` is not a second copy of the xml for Codecov's
       # benefit — `scripts/error_branch_coverage.py` reads `coverage.json` and
