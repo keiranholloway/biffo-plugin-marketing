@@ -8,16 +8,17 @@ whole point of this file; everything else checks that the composed video is
 actually what was asked for (right placement ratio, right number of stills,
 caption present/absent, failure on bad input).
 
-Skipped, not failed, when no `ffmpeg` binary is on `PATH` — this module
-shells out to a system binary this repo does not control (see
-`video_assembly.py`'s "Deployment" docstring section), and a CI runner or a
-contributor's machine without it should not read as this module being
-broken.
+When `ffmpeg` or `ffprobe` is not on `PATH`: skipped on a contributor's
+machine, which should not read as this module being broken (see
+`video_assembly.py`'s "Deployment" docstring section), but **failed under
+CI** (`CI` set), where a skip would let a regression here merge green having
+run none of these.
 """
 
 from __future__ import annotations
 
 import io
+import os
 import shutil
 from typing import cast
 
@@ -35,10 +36,19 @@ from marketing.video_assembly import (
     assemble,
 )
 
-pytestmark = pytest.mark.skipif(
-    shutil.which("ffmpeg") is None,
-    reason="ffmpeg is not on PATH — see video_assembly.py's Deployment section.",
-)
+_MISSING_TOOLS = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
+
+
+@pytest.fixture(autouse=True)
+def _require_ffmpeg() -> None:
+    if not _MISSING_TOOLS:
+        return
+    reason = (
+        f"{' and '.join(_MISSING_TOOLS)} not on PATH — see video_assembly.py's Deployment section."
+    )
+    if os.environ.get("CI"):
+        pytest.fail(reason)
+    pytest.skip(reason)
 
 
 def _png_bytes(width: int, height: int, color: tuple[int, int, int]) -> bytes:
