@@ -189,6 +189,20 @@ _assert_output_contains() {
   fi
 }
 
+_assert_output_not_contains() {
+  name=$1
+  needle=$2
+  if grep -qF "$needle" "$OUT_FILE"; then
+    echo "FAIL: $name -- expected output NOT to mention '$needle'"
+    echo "--- output ---"
+    cat "$OUT_FILE"
+    echo "--------------"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: $name does not mention '$needle'"
+  fi
+}
+
 # ============================================================================
 # Case table (must-NOT-block first, then must-block), each run against the
 # real target script -- not a reimplementation of its logic.
@@ -203,6 +217,8 @@ _run dev
 _assert_exit "pre-existing, version unchanged by diff" 0
 _assert_output_contains "pre-existing case names it as pre-existing" "pre-existing"
 _assert_output_contains "pre-existing case cites #1673" "#1673"
+_assert_output_contains "pre-existing per-finding line (PR wording)" "pre-existing, not introduced by this diff"
+_assert_output_contains "pre-existing summary line (PR wording)" "all pre-existing on origin/dev and unrelated to this diff"
 
 # 2. INTRODUCED via upgrade: base had a clean version, this diff's uv.lock
 #    moved it to the flagged version. Must block.
@@ -210,7 +226,8 @@ _init_repo "26.0.0" "26.1.2" pip
 _stage_finding pip 26.1.2
 _run dev
 _assert_exit "introduced by upgrade" 1
-_assert_output_contains "introduced-by-upgrade case names it as introduced" "introduced"
+_assert_output_contains "introduced per-finding line (PR wording)" "upgraded to this version by this diff"
+_assert_output_contains "introduced summary line (PR wording)" "1 vulnerability(ies) introduced or upgraded by this diff"
 
 # 3. INTRODUCED via new dependency: base's lockfile has no such package at
 #    all; this diff added it at an already-vulnerable version. Must block.
@@ -233,6 +250,9 @@ _init_repo "26.1.2" "26.1.2" pip
 _stage_finding pip 26.1.2
 _run ""
 _assert_exit "no PR context -- always blocks" 1
+_assert_output_contains "no PR context per-finding line" "pip@26.1.2 has an advisory — no base-branch comparison applies to this event"
+_assert_output_contains "no PR context summary line" "1 vulnerability(ies) found; no base-branch comparison applies to this event"
+_assert_output_not_contains "no PR context blames no diff" "this diff"
 
 # 5. PR context, but the base ref cannot be resolved locally (e.g. a shallow
 #    checkout, or a distributed copy running where fetch-depth: 0 was not
@@ -297,6 +317,264 @@ _assert_output_contains "crash names the tree as unaudited" "INCONCLUSIVE"
 _assert_output_contains "crash reports pip-audit's exit status" "pip-audit last exited 139"
 _assert_output_contains "crash names it as a signal, not a network fault" "killed by signal 11"
 _assert_output_contains "crash carries the first stderr line" "Fatal Python error: Segmentation fault"
+
+# 9. A vulnerability that is counted but cannot be itemised (no name, no
+#    version) is unclassifiable and must block, not read as pre-existing
+#    (#2591).
+_init_repo "26.1.2" "26.1.2" pip
+_stage_finding "" ""
+_run dev
+_assert_exit "unitemised vulnerability blocks" 1
+_assert_output_contains "unitemised vulnerability" "1 vulnerable package(s) counted but not itemised"
+
+# 10. A vulnerability count that cannot be read is inconclusive, not zero.
+_init_repo "26.1.2" "26.1.2" pip
+echo '{"dependencies": "unexpected"}' > "$STUB_DIR/pip-audit-output.json"
+_run dev
+_assert_exit "unreadable vulnerability count -- inconclusive" 2
+_assert_output_contains "unreadable count" "could not read the vulnerability count"
+
+# ============================================================================
+# PUSH and MERGE-QUEUE runs (#2593). No GITHUB_BASE_REF, but the event payload
+# names the commit the branch moved from. Before this, every finding on a push
+# to dev counted as new, so an advisory published overnight turned dev red.
+# ============================================================================
+_run_event() {
+  # A run with no GITHUB_BASE_REF, set up as Actions does for event `$1`, with
+  # `$2` as the event payload's JSON.
+  printf '%s\n' "$2" > "$STUB_DIR/event.json"
+  GITHUB_EVENT_NAME=$1
+  GITHUB_EVENT_PATH="$STUB_DIR/event.json"
+  export GITHUB_EVENT_NAME GITHUB_EVENT_PATH
+  _run ""
+  unset GITHUB_EVENT_NAME GITHUB_EVENT_PATH
+}
+
+_head_sha() {
+  git -C "$REPO_DIR" rev-parse HEAD
+}
+
+_commit_all() {
+  ( cd "$REPO_DIR" && git add -A && git commit -q --allow-empty -m "$1" )
+}
+
+# After a push, origin/dev is already the pushed commit. Set it so in every
+# push case, so comparing against it (which would pass everything) fails here.
+_land_on_dev() {
+  git -C "$REPO_DIR" branch -q -f origin/dev HEAD
+}
+
+ZERO_SHA=0000000000000000000000000000000000000000
+
+# Two pins; each case moves some of them and pushes.
+_push_repo() {
+  # $1 = pip version before the push, $2 = another-pkg version before it
+  _init_repo "0" "0" placeholder
+  _write_lock_two "$REPO_DIR/uv.lock" pip "$1" another-pkg "$2"
+  _commit_all "dev before the push"
+  BEFORE=$(_head_sha)
+}
+
+# P1. Pre-existing: the push touches no dependency. Must not block.
+_push_repo "26.1.2" "1.0.0"
+_commit_all "unrelated change"
+_land_on_dev
+_stage_finding pip 26.1.2
+_run_event push "{\"before\":\"$BEFORE\"}"
+_assert_exit "push: pre-existing finding does not block" 0
+_assert_output_contains "push: named as pre-existing" "pre-existing, not introduced by this push"
+_assert_output_contains "push: summary blames no PR diff" "all pre-existing on $BEFORE and unrelated to this push"
+_assert_output_not_contains "push: no mention of a diff" "this diff"
+
+# P2. The push adds a vulnerable package, next to a pre-existing one. The new
+#     one blocks; the old one is still named pre-existing. The package arrives
+#     in the FIRST of two pushed commits, so comparing against HEAD^ would miss.
+_init_repo "0" "0" placeholder
+_write_lock "$REPO_DIR/uv.lock" another-pkg "1.0.0"
+_commit_all "dev before the push"
+BEFORE=$(_head_sha)
+_write_lock_two "$REPO_DIR/uv.lock" pip "26.1.2" another-pkg "1.0.0"
+_commit_all "add a vulnerable package"
+_commit_all "then something else"
+_land_on_dev
+cat > "$STUB_DIR/pip-audit-output.json" <<'JSON'
+{"dependencies": [
+  {"name": "pip", "version": "26.1.2", "vulns": [{"id": "PYSEC-2026-3721"}]},
+  {"name": "another-pkg", "version": "1.0.0", "vulns": [{"id": "PYSEC-0000-0000"}]}
+]}
+JSON
+_run_event push "{\"before\":\"$BEFORE\"}"
+_assert_exit "push: newly introduced vulnerable package blocks" 1
+_assert_output_contains "push: new package named" "pip@26.1.2 — new to this tree or upgraded to this version by this push"
+_assert_output_contains "push: old one stays pre-existing" "another-pkg@1.0.0 has an advisory but is unchanged from"
+_assert_output_contains "push: counts" "1 vulnerability(ies) introduced or upgraded by this push (1 more pre-existing"
+
+# P3. The push upgrades a package into the flagged version. Must block.
+_push_repo "26.0.0" "1.0.0"
+_write_lock_two "$REPO_DIR/uv.lock" pip "26.1.2" another-pkg "1.0.0"
+_commit_all "upgrade into the advisory"
+_land_on_dev
+_stage_finding pip 26.1.2
+_run_event push "{\"before\":\"$BEFORE\"}"
+_assert_exit "push: upgrade into a vulnerable version blocks" 1
+
+# P4. UNRESOLVABLE base: nothing to compare against is never a pass. A new
+#     branch (all zeros), a commit this checkout lacks, a payload with no
+#     `before`, and no payload at all.
+_push_repo "26.1.2" "1.0.0"
+_commit_all "unrelated change"
+_land_on_dev
+_stage_finding pip 26.1.2
+for payload in "{\"before\":\"$ZERO_SHA\"}" '{"before":"1111111111111111111111111111111111111111"}' '{}' 'not json'; do
+  _run_event push "$payload"
+  _assert_exit "push: unresolvable base blocks ($payload)" 1
+  _assert_output_contains "push: unresolvable base says why ($payload)" "does not resolve locally"
+  _assert_output_contains "push: unresolvable base blocks the finding ($payload)" "pip@26.1.2 has an advisory — no base-branch comparison applies to this event"
+done
+GITHUB_EVENT_NAME=push
+export GITHUB_EVENT_NAME
+unset GITHUB_EVENT_PATH
+_run ""
+unset GITHUB_EVENT_NAME
+_assert_exit "push: no event payload file blocks" 1
+
+# P5. A scheduled or manual run reports everything, whatever its payload holds:
+#     the daily base-branch scan depends on it.
+for event in schedule workflow_dispatch; do
+  _run_event "$event" "{\"before\":\"$BEFORE\"}"
+  _assert_exit "$event: every finding still blocks" 1
+done
+
+# P6. Merge queue: same comparison, from `.merge_group.base_sha`.
+_run_event merge_group "{\"merge_group\":{\"base_sha\":\"$BEFORE\"}}"
+_assert_exit "merge_group: pre-existing finding does not block" 0
+_push_repo "26.0.0" "1.0.0"
+_write_lock_two "$REPO_DIR/uv.lock" pip "26.1.2" another-pkg "1.0.0"
+_commit_all "queued upgrade into the advisory"
+_run_event merge_group "{\"merge_group\":{\"base_sha\":\"$BEFORE\"}}"
+_assert_exit "merge_group: introduced finding blocks" 1
+_assert_output_contains "merge_group: names the queue entry" "upgraded to this version by this merge group"
+
+# ============================================================================
+# PRODUCT-DOMAIN requirements (#2596). `sync-domain-deps.sh` installs
+# `domains/<name>/requirements.txt` into the audited environment, and none of
+# it is in uv.lock -- so every advisory against such a package read as new.
+# ============================================================================
+DOMAINS=services/api/src/api/domains
+
+_domain_pins() {
+  # $1 = domain directory name, remaining args = requirements.txt lines
+  dp_dir="$REPO_DIR/$DOMAINS/$1"
+  shift
+  mkdir -p "$dp_dir"
+  printf '%s\n' "$@" > "$dp_dir/requirements.txt"
+}
+
+_domain_repo() {
+  # Base commit: a core lock, plus one domain pinning `$@`.
+  _init_repo "26.2.1" "26.2.1" pip
+  _domain_pins geo "$@"
+  _commit_all "dev before the push"
+  _land_on_dev
+  BEFORE=$(_head_sha)
+}
+
+# D1. The reported repro: a push that touches nothing. Must not block.
+_domain_repo "domain-only-pkg==1.0.0"
+_commit_all "unrelated change"
+_land_on_dev
+_stage_finding domain-only-pkg 1.0.0
+_run_event push "{\"before\":\"$BEFORE\"}"
+_assert_exit "domain: unchanged pin does not block a push" 0
+_assert_output_contains "domain: names where the pin was found" "domain-only-pkg@1.0.0 has an advisory but is unchanged from $BEFORE's product-domain requirements"
+
+# D2. The same on a PR and in the merge queue.
+_run dev
+_assert_exit "domain: unchanged pin does not block a PR" 0
+_run_event merge_group "{\"merge_group\":{\"base_sha\":\"$BEFORE\"}}"
+_assert_exit "domain: unchanged pin does not block a merge group" 0
+
+# D3. With nothing to compare against, it still blocks.
+_run_event schedule "{}"
+_assert_exit "domain: scheduled scan still reports it" 1
+_run_event push "{\"before\":\"$ZERO_SHA\"}"
+_assert_exit "domain: unresolvable base still blocks" 1
+_run "some-branch-that-was-never-fetched"
+_assert_exit "domain: unresolvable PR base still blocks" 1
+
+# D4. The push upgrades the domain pin into the flagged version.
+_domain_repo "domain-only-pkg==0.9.0"
+_domain_pins geo "domain-only-pkg==1.0.0"
+_commit_all "upgrade the domain pin"
+_land_on_dev
+_stage_finding domain-only-pkg 1.0.0
+_run_event push "{\"before\":\"$BEFORE\"}"
+_assert_exit "domain: upgrade into a vulnerable version blocks" 1
+_assert_output_contains "domain: upgrade named" "domain-only-pkg@1.0.0 — new to this tree or upgraded to this version by this push"
+
+# D5. The push adds the package: to an existing file, then in a new domain.
+_domain_repo "something-else==1.0.0"
+_domain_pins geo "something-else==1.0.0" "domain-only-pkg==1.0.0"
+_commit_all "add a vulnerable domain dependency"
+_stage_finding domain-only-pkg 1.0.0
+_run_event push "{\"before\":\"$BEFORE\"}"
+_assert_exit "domain: newly added dependency blocks" 1
+_domain_repo "something-else==1.0.0"
+_domain_pins billing "domain-only-pkg==1.0.0"
+_commit_all "add a domain with a vulnerable dependency"
+_run_event push "{\"before\":\"$BEFORE\"}"
+_assert_exit "domain: newly added domain blocks" 1
+
+# D6. A pin is matched as the installer reads it: any spelling of the name
+#     (PEP 503), extras, markers, comments, CRLF, a later domain, `2.0` for
+#     an installed 2.0.0.
+_domain_repo "# first domain" "unrelated==3.0"
+_domain_pins zeta "Domain_Only.Pkg[extra]==2.0 ; python_version >= \"3.13\"  # why" \
+  "crlf-pkg==1.0.0$(printf '\r')"
+_commit_all "dev before the push"
+BEFORE=$(_head_sha)
+_stage_finding domain-only-pkg 2.0.0
+_run_event push "{\"before\":\"$BEFORE\"}"
+_assert_exit "domain: normalised name and version match" 0
+_stage_finding crlf-pkg 1.0.0
+_run_event push "{\"before\":\"$BEFORE\"}"
+_assert_exit "domain: CRLF file matches" 0
+_stage_finding domain-only-pkg 2.0.1
+_run_event push "{\"before\":\"$BEFORE\"}"
+_assert_exit "domain: a different version still blocks" 1
+
+# D6b. Any PEP 440 spelling of the installed version matches, and only that.
+_domain_repo "domain-only-pkg==2024.01.0-RC1" "other-pkg==v0!1.0_alpha+Ubuntu-01" \
+  "post-pkg==1.0-1"
+_commit_all "unrelated change"
+for spelled in "domain-only-pkg 2024.1rc1" "other-pkg 1.0a0+ubuntu.1" "post-pkg 1.0.post1"; do
+  _stage_finding ${spelled% *} ${spelled#* }
+  _run_event push "{\"before\":\"$BEFORE\"}"
+  _assert_exit "domain: another spelling of $spelled matches" 0
+done
+_stage_finding domain-only-pkg 2024.1rc2
+_run_event push "{\"before\":\"$BEFORE\"}"
+_assert_exit "domain: another pre-release still blocks" 1
+
+# D7. Only the files sync-domain-deps.sh installs count: not a commented-out
+#     pin, not a `_`-prefixed directory, not a requirements.txt elsewhere.
+_domain_repo "# domain-only-pkg==1.0.0"
+_domain_pins _scratch "domain-only-pkg==1.0.0"
+_domain_pins geo/nested "domain-only-pkg==1.0.0"
+printf 'domain-only-pkg==1.0.0\n' > "$REPO_DIR/requirements.txt"
+_commit_all "dev before the push"
+BEFORE=$(_head_sha)
+_stage_finding domain-only-pkg 1.0.0
+_run_event push "{\"before\":\"$BEFORE\"}"
+_assert_exit "domain: files that are never installed excuse nothing" 1
+
+# D8. A core package upgraded by the push is judged by uv.lock alone.
+_domain_repo "pip==26.1.2"
+_write_lock "$REPO_DIR/uv.lock" pip "26.1.2"
+_commit_all "upgrade pip into the advisory"
+_stage_finding pip 26.1.2
+_run_event push "{\"before\":\"$BEFORE\"}"
+_assert_exit "domain: does not override the base uv.lock version" 1
 
 # ============================================================================
 # uv WORKSPACE MEMBERS (#2120). The export and the classification must read
@@ -474,6 +752,19 @@ PYP
   _run dev
   _assert_exit "workspace member: PR bumping own lock into an advisory blocks" 1
   _assert_output_contains "workspace member: regression named as introduced" "introduced"
+
+  # Domain requirements are installed into the workspace environment only, so
+  # they excuse nothing in a tree audited from its own lockfile (#2596).
+  _ws_repo "4.14.2" "4.14.2" "4.14.2"
+  _domain_pins geo "anyio==4.14.1"
+  # The member's base lock must not hold anyio at all for the case to bite.
+  sed -i 's/^name = "anyio"$/name = "not-anyio"/' "$REPO_DIR/services/m/uv.lock"
+  _commit_all "base: domain pins anyio, member lock does not"
+  _land_on_dev
+  _ws_lock "$REPO_DIR/services/m/uv.lock" "4.14.1" member
+  _commit_all "member lock gains the vulnerable anyio"
+  _run dev
+  _assert_exit "domain pin does not excuse another tree's finding" 1
 
   # 11. A scratch directory INSIDE the repository would put the workspace root
   #     back above the staged copy and silently restore the wrong-lock export.
