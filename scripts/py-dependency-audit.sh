@@ -83,13 +83,23 @@
 # tells a PR that upgrades a DIFFERENT package into a vulnerable version
 # apart from one that never touches the flagged package at all.
 #
+# The installed workspace environment also holds the product-domain layer
+# `sync-domain-deps.sh` adds from `domains/<name>/requirements.txt`, so a
+# package absent from the base lockfile is compared against those files on the
+# base commit too (#2596).
+#
 # `GITHUB_BASE_REF` is the base branch name and is set ONLY for a
-# `pull_request`/`pull_request_target` event — empty on `push`,
-# `workflow_dispatch` and `merge_group`. That is deliberate, not a gap:
-# outside a PR there is no "diff" to attribute a finding to, so the
-# classification does not apply and every finding blocks exactly as before
-# — which is the correct behaviour for dev itself (#1671 fixed dev's own red
-# by bumping the lockfile, not by reclassifying it away).
+# `pull_request`/`pull_request_target` event. A `push` (including the push to
+# `dev` that follows a merge) and a `merge_group` run have no base branch, but
+# their event payload names the commit they moved from — `.before` and
+# `.merge_group.base_sha` — so findings are compared against that (#2593).
+# Without it, an advisory published overnight turned every push to `dev` red
+# on findings no commit had introduced (tabsii-platform#1739). Every other
+# event (`schedule`, `workflow_dispatch`, a local run) has no change to
+# attribute a finding to, so every finding blocks — the scheduled base-branch
+# scan relies on exactly that. The messages then say that no base-branch
+# comparison applies to the event, rather than naming a diff that does not
+# exist (#2588).
 #
 # `origin/$GITHUB_BASE_REF` must already be a resolvable local ref for the
 # comparison to run at all — the `python` job's checkout uses
@@ -97,7 +107,9 @@
 # NOT resolvable (a shallow checkout, or a distributed copy of this script
 # running somewhere that checkout is missing), comparison fails CLOSED: every
 # finding blocks, same as before this fix, rather than silently waving a real
-# regression through because the check could not be performed.
+# regression through because the check could not be performed. The same holds
+# for a push whose previous commit does not resolve (a new branch, a force
+# push, a shallow checkout).
 #
 # POSIX sh (the CI step runs `sh scripts/...`, i.e. dash) — no `pipefail`.
 set -u
@@ -147,16 +159,101 @@ _lockfile_version_for() {
   '
 }
 
-# Classify one (package, version) finding as "introduced" (blocks) or
-# "pre-existing" (does not) by comparing against the SAME tree's uv.lock on
-# the PR's base branch. `$1` name, `$2` the version pip-audit flagged, `$3`
-# the tree's uv.lock path relative to the repo root. Always prints
-# "introduced" — the old, safe behaviour — when a comparison cannot be made
-# at all: no base ref (not a PR), or the ref does not resolve locally.
+# Succeeds if a product-domain requirements file on the base commit pins
+# package `$1` at version `$2`. `sync-domain-deps.sh` installs those files into
+# the workspace environment on top of uv.lock, so a package only a domain needs
+# is in no lockfile and read as new on every run (#2596). The files are the ones
+# `domain_requirements.py` lists. Names compare as PEP 503 and versions as PEP
+# 440 (`2.0` equals `2.0.0`), because these files are written by hand or by another tool, unlike
+# uv.lock. A transitive dependency a file leaves unpinned has no base version
+# to compare, so it still blocks.
+DOMAINS_PATH="services/api/src/api/domains"
+_pinned_by_base_domain() {
+  pins_file="$(mktemp)"
+  git -C "$REPO_ROOT" ls-tree -r --name-only "$BASE_REMOTE_REF" -- "$DOMAINS_PATH" 2>/dev/null \
+    | grep -E "^${DOMAINS_PATH}/[^_/][^/]*/requirements\.txt\$" \
+    | while IFS= read -r pins_path; do
+        git -C "$REPO_ROOT" show "${BASE_REMOTE_REF}:${pins_path}" 2>/dev/null
+        echo
+      done > "$pins_file"
+  awk -v name="$1" -v version="$2" '
+    function dist(n) { n = tolower(n); gsub(/[-_.]+/, "-", n); return n }
+    function num(n) { sub(/^0+/, "", n); return n == "" ? "0" : n }
+    # One spelling per PEP 440 version, as `_version_key` in
+    # domain_requirements.py does; the skeletons do not ship that module.
+    function canon(v,    key, loc, part, count, i, word, n) {
+      v = tolower(v)
+      sub(/^v/, "", v)
+      if (i = index(v, "+")) {
+        count = split(substr(v, i + 1), part, /[-_.]/)
+        for (n = 1; n <= count; n++)
+          loc = loc (n > 1 ? "." : "+") (part[n] ~ /^[0-9]+$/ ? num(part[n]) : part[n])
+        v = substr(v, 1, i - 1)
+      }
+      if (match(v, /^[0-9]+!/)) {
+        n = num(substr(v, 1, RLENGTH - 1))
+        if (n != "0") key = n "!"
+        v = substr(v, RLENGTH + 1)
+      }
+      if (!match(v, /^[0-9]+(\.[0-9]+)*/)) return key v loc
+      count = split(substr(v, 1, RLENGTH), part, ".")
+      v = substr(v, RLENGTH + 1)
+      while (count > 1 && num(part[count]) == "0") count--
+      for (i = 1; i <= count; i++) key = key (i > 1 ? "." : "") num(part[i])
+      while (v != "") {
+        if (match(v, /^-[0-9]+/)) {
+          word = "post"
+          n = substr(v, 2, RLENGTH - 1)
+          v = substr(v, RLENGTH + 1)
+        } else {
+          sub(/^[-_.]/, "", v)
+          if (!match(v, /^[a-z]+/)) break
+          word = substr(v, 1, RLENGTH)
+          v = substr(v, RLENGTH + 1)
+          n = ""
+          if (match(v, /^[-_.]?[0-9]+/)) {
+            n = substr(v, 1, RLENGTH)
+            sub(/^[-_.]/, "", n)
+            v = substr(v, RLENGTH + 1)
+          }
+          if (word == "alpha") word = "a"
+          else if (word == "beta") word = "b"
+          else if (word == "c" || word == "pre" || word == "preview") word = "rc"
+          else if (word == "rev" || word == "r") word = "post"
+        }
+        key = key "." word num(n)
+      }
+      return key v loc
+    }
+    {
+      sub(/#.*/, "")
+      sub(/;.*/, "")
+      gsub(/[ \t\r]/, "")
+      if (split($0, pin, "==") != 2) next
+      sub(/\[.*\]/, "", pin[1])
+      if (dist(pin[1]) == dist(name) && canon(pin[2]) == canon(version)) found = 1
+    }
+    END { exit !found }
+  ' "$pins_file"
+  pins_rc=$?
+  rm -f "$pins_file"
+  return "$pins_rc"
+}
+
+# Classify one (package, version) finding as "introduced" (blocks),
+# "pre-existing" or "pre-existing-domain" (neither does) by comparing against
+# the SAME tree's uv.lock on the base commit (the PR's base branch, or what a
+# push started from). `$1` name, `$2` the version pip-audit flagged, `$3` the
+# tree's uv.lock path relative to the repo root, `$4` the pip-audit selection
+# flags — empty for the installed workspace environment, the only place domain
+# requirements apply. Always prints "introduced" — the old, safe behaviour —
+# when a comparison cannot be made at all: no base for this event, or the base
+# does not resolve locally.
 _classify_finding() {
   finding_name="$1"
   finding_version="$2"
   finding_lockfile_relpath="$3"
+  finding_selection="$4"
 
   if [ "$COMPARE_MODE" -ne 1 ]; then
     printf 'introduced'
@@ -181,13 +278,17 @@ _classify_finding() {
   rm -f "$base_lock_file"
   if [ -n "$base_version" ] && [ "$base_version" = "$finding_version" ]; then
     printf 'pre-existing'
+  elif [ -z "$base_version" ] && [ -z "$finding_selection" ] \
+    && _pinned_by_base_domain "$finding_name" "$finding_version"; then
+    printf 'pre-existing-domain'
   else
     printf 'introduced'
   fi
 }
 
 # Audit one dependency set. Returns 0 if clean or inconclusive, 1 on a real
-# finding that this diff introduced or upgraded to. `$1` is a human label,
+# finding that the change under test introduced or upgraded to. `$1` is a
+# human label,
 # `$2` the extra pip-audit flags that select what to audit — empty for this
 # workspace's installed environment, or `-r <file>` for a requirements file
 # exported from a skeleton lockfile. `$3` is this tree's uv.lock path
@@ -229,6 +330,15 @@ audit_deps() {
     if printf '%s' "$out" | jq -e '.dependencies' >/dev/null 2>&1; then
       vuln_count="$(printf '%s' "$out" | jq '[.dependencies[].vulns[]?] | length')"
       pkg_count="$(printf '%s' "$out" | jq '.dependencies | length')"
+      # A count jq could not produce is empty, which fails the `-gt 0` test
+      # below and would report the tree clean (#2591).
+      case "${vuln_count:-x}" in
+        *[!0-9]*)
+          echo "::error::${label}: could not read the vulnerability count from the audit output, so this is INCONCLUSIVE and BLOCKS (#2591); advisory source answered ${seen_at}."
+          inconclusive=$((inconclusive + 1))
+          return 0
+          ;;
+      esac
       if [ "$vuln_count" -gt 0 ]; then
         introduced_count=0
         preexisting_count=0
@@ -239,13 +349,18 @@ audit_deps() {
         # and lose every update the instant it exits.
         while IFS="$(printf '\t')" read -r finding_pkg finding_ver; do
           [ -z "$finding_pkg" ] && continue
-          verdict="$(_classify_finding "$finding_pkg" "$finding_ver" "$lockfile_relpath")"
-          if [ "$verdict" = "pre-existing" ]; then
+          verdict="$(_classify_finding "$finding_pkg" "$finding_ver" "$lockfile_relpath" "$extra")"
+          if [ "$verdict" = "pre-existing" ] || [ "$verdict" = "pre-existing-domain" ]; then
             preexisting_count=$((preexisting_count + 1))
-            echo "::warning::${label}: ${finding_pkg}@${finding_ver} has an advisory but is unchanged from ${BASE_REMOTE_REF}'s lockfile — pre-existing, not introduced by this diff (#1673)."
+            pinned_in="lockfile"
+            [ "$verdict" = "pre-existing-domain" ] && pinned_in="product-domain requirements"
+            echo "::warning::${label}: ${finding_pkg}@${finding_ver} has an advisory but is unchanged from ${BASE_REMOTE_REF}'s ${pinned_in} — pre-existing, not introduced by ${CHANGE_LABEL} (#1673)."
+          elif [ -z "$CHANGE_LABEL" ]; then
+            introduced_count=$((introduced_count + 1))
+            echo "::error::${label}: ${finding_pkg}@${finding_ver} has an advisory — no base-branch comparison applies to this event, so it blocks."
           else
             introduced_count=$((introduced_count + 1))
-            echo "::error::${label}: ${finding_pkg}@${finding_ver} — new to this tree or upgraded to this version by this diff (or a base-branch comparison was not possible)."
+            echo "::error::${label}: ${finding_pkg}@${finding_ver} — new to this tree or upgraded to this version by ${CHANGE_LABEL} (or a base-branch comparison was not possible)."
           fi
         done < "$findings_file"
         rm -f "$findings_file"
@@ -265,13 +380,27 @@ audit_deps() {
         head -c 4000 "$dump_file"
         rm -f "$dump_file"
 
+        # Every vulnerable package counted must have been classified above.
+        # One that was not is neither introduced nor pre-existing, and must not
+        # fall through to a pass (#2591).
+        vuln_pkg_count="$(printf '%s' "$out" | jq '[.dependencies[] | select(.vulns | length > 0)] | length')"
+        unclassified_count=$((vuln_pkg_count - introduced_count - preexisting_count))
+        if [ "$unclassified_count" -gt 0 ]; then
+          echo "::error::${label}: ${unclassified_count} vulnerable package(s) counted but not itemised, so they cannot be classified — blocking (#2591)."
+          return 1
+        fi
+
         if [ "$introduced_count" -gt 0 ]; then
-          echo "::error::${label}: ${introduced_count} vulnerability(ies) introduced or upgraded by this diff (${preexisting_count} more pre-existing, not counted against it)."
+          if [ -z "$CHANGE_LABEL" ]; then
+            echo "::error::${label}: ${introduced_count} vulnerability(ies) found; no base-branch comparison applies to this event, so every finding blocks."
+          else
+            echo "::error::${label}: ${introduced_count} vulnerability(ies) introduced or upgraded by ${CHANGE_LABEL} (${preexisting_count} more pre-existing, not counted against it)."
+          fi
           return 1
         fi
 
         preexisting_total=$((preexisting_total + preexisting_count))
-        echo "${label}: ${preexisting_count} vulnerability(ies) found, all pre-existing on ${BASE_REMOTE_REF} and unrelated to this diff — not blocking (#1673)."
+        echo "${label}: ${preexisting_count} vulnerability(ies) found, all pre-existing on ${BASE_REMOTE_REF} and unrelated to ${CHANGE_LABEL} — not blocking (#1673)."
         return 0
       fi
       # State the population and the moment, so the green is falsifiable: a
@@ -313,19 +442,42 @@ fi
 
 WORKSPACE_ABS=$(pwd -P)
 
-# Decide once, for the whole run, whether a base-branch comparison is even
-# possible (#1673 — see the docstring above `set -u`). `GITHUB_BASE_REF` is
-# only ever set by a `pull_request`/`pull_request_target` event; everywhere
-# else COMPARE_MODE stays 0 and every finding blocks, unchanged from before.
+# Decide once, for the whole run, whether a base comparison is even possible
+# (#1673, #2593 — see the docstring above `set -u`). Where it is not,
+# COMPARE_MODE stays 0 and every finding blocks.
 BASE_REMOTE_REF=""
 COMPARE_MODE=0
+# What a finding is attributed to in the messages. Empty means there is nothing
+# to attribute it to, so every finding blocks.
+CHANGE_LABEL=""
 if [ -n "${GITHUB_BASE_REF:-}" ]; then
+  CHANGE_LABEL="this diff"
   candidate="origin/${GITHUB_BASE_REF}"
   if git rev-parse --verify --quiet "${candidate}^{commit}" >/dev/null 2>&1; then
     BASE_REMOTE_REF="$candidate"
     COMPARE_MODE=1
   else
     echo "::warning::py-dependency-audit: base branch is '${GITHUB_BASE_REF}' but '${candidate}' does not resolve locally (shallow checkout?) — cannot tell a pre-existing finding from one this diff introduced, so every finding will block, same as before #1673."
+  fi
+else
+  # No PR, but a push or a merge-queue entry still names the commit it moved
+  # the branch from, in the event payload (#2593). NOT `origin/<branch>`: on a
+  # push that is already HEAD, and every finding would read as pre-existing.
+  event_base_field=""
+  case "${GITHUB_EVENT_NAME:-}" in
+    push) event_base_field='.before' event_change="this push" ;;
+    merge_group) event_base_field='.merge_group.base_sha' event_change="this merge group" ;;
+  esac
+  if [ -n "$event_base_field" ]; then
+    event_base="$(jq -r "${event_base_field} // empty" "${GITHUB_EVENT_PATH:-/dev/null}" 2>/dev/null)"
+    if [ -n "$event_base" ] && git rev-parse --verify --quiet "${event_base}^{commit}" >/dev/null 2>&1; then
+      BASE_REMOTE_REF="$event_base"
+      COMPARE_MODE=1
+      CHANGE_LABEL="$event_change"
+      echo "py-dependency-audit: comparing against ${event_base}, the commit ${event_change} started from."
+    else
+      echo "::warning::py-dependency-audit: ${GITHUB_EVENT_NAME} event, but its previous commit ('${event_base:-not in the event payload}') does not resolve locally (new branch, force push or shallow checkout?) — nothing to compare against, so every finding will block."
+    fi
   fi
 fi
 
@@ -489,7 +641,7 @@ if [ "$inconclusive" -ne 0 ]; then
 fi
 
 if [ "$preexisting_total" -gt 0 ]; then
-  echo "py-dependency-audit: audited ${tree_count} tree(s), 0 blocking findings (${preexisting_total} pre-existing on ${BASE_REMOTE_REF}, unrelated to this diff — see #1673)."
+  echo "py-dependency-audit: audited ${tree_count} tree(s), 0 blocking findings (${preexisting_total} pre-existing on ${BASE_REMOTE_REF}, unrelated to ${CHANGE_LABEL} — see #1673)."
 else
   echo "py-dependency-audit: audited ${tree_count} tree(s), 0 blocking findings."
 fi
